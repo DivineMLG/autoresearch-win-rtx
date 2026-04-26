@@ -43,7 +43,8 @@ BOS_TOKEN = "<|reserved_0|>"
 # ---------------------------------------------------------------------------
 
 DEFAULT_DATASET = "tinystories"
-DATASET_CHOICES = ("tinystories",)
+DATASET_CHOICES = ("tinystories", "spy_1m")
+OHLCV_DATASETS = ("spy_1m",)
 
 
 def _default_cache_dir():
@@ -77,6 +78,11 @@ DATASET_CONFIGS = {
             "val": (10_000, 20_000),
             "train": (20_000, None),
         },
+    },
+    "spy_1m": {
+        "filename": "spy_1m.parquet",
+        "url": None,
+        "splits": None,
     },
 }
 
@@ -217,6 +223,17 @@ def _download_tinystories_file(dataset_name):
 
 def download_data(dataset_name):
     dataset = _resolve_dataset_name(dataset_name)
+    if dataset in OHLCV_DATASETS:
+        config = DATASET_CONFIGS[dataset]
+        data_dir = _data_dir(dataset)
+        filepath = os.path.join(data_dir, config["filename"])
+        if not os.path.exists(filepath):
+            raise FileNotFoundError(
+                f"OHLCV parquet missing at {filepath}.\n"
+                f"Run: uv run python -m ohlcv.download_alpaca   (with APCA_API_* env vars set)"
+            )
+        print(f"Data: {config['filename']} present at {filepath}")
+        return
     _download_tinystories_file(dataset)
 
 
@@ -283,6 +300,9 @@ def text_iterator(dataset_name=None, max_chars=1_000_000_000, doc_cap=10_000):
 
 def train_tokenizer(dataset_name=None):
     dataset = _resolve_dataset_name(dataset_name)
+    if dataset in OHLCV_DATASETS:
+        return _train_ohlcv_tokenizer(dataset)
+
     tokenizer_dir = _tokenizer_dir(dataset)
     tokenizer_pkl = os.path.join(tokenizer_dir, "tokenizer.pkl")
     token_bytes_path = os.path.join(tokenizer_dir, "token_bytes.pt")
@@ -349,6 +369,49 @@ def train_tokenizer(dataset_name=None):
 
 
 # ---------------------------------------------------------------------------
+# OHLCV tokenizer training
+# ---------------------------------------------------------------------------
+
+
+def _train_ohlcv_tokenizer(dataset):
+    from ohlcv.tokenizer import fit_tokenizer_from_parquet, tokenize_split_to_bin
+
+    tokenizer_dir = _tokenizer_dir(dataset)
+    data_dir = _data_dir(dataset)
+    tokenizer_pkl = os.path.join(tokenizer_dir, "tokenizer.pkl")
+    token_bytes_path = os.path.join(tokenizer_dir, "token_bytes.pt")
+    train_bin = os.path.join(data_dir, "train.bin")
+    val_bin = os.path.join(data_dir, "val.bin")
+
+    parquet_path = os.path.join(data_dir, DATASET_CONFIGS[dataset]["filename"])
+    if not os.path.exists(parquet_path):
+        raise FileNotFoundError(f"OHLCV parquet missing at {parquet_path}.")
+
+    if all(os.path.exists(p) for p in (tokenizer_pkl, token_bytes_path, train_bin, val_bin)):
+        print(f"Tokenizer: already built at {tokenizer_dir}")
+        return
+
+    os.makedirs(tokenizer_dir, exist_ok=True)
+    print(f"Tokenizer: fitting OHLCV bins from {parquet_path}...")
+    t0 = time.time()
+    tokenizer = fit_tokenizer_from_parquet(parquet_path, train_fraction=0.85)
+    with open(tokenizer_pkl, "wb") as f:
+        pickle.dump(tokenizer, f)
+    print(f"Tokenizer: fit + saved in {time.time() - t0:.1f}s -> {tokenizer_pkl}")
+
+    print("Tokenizer: encoding train/val .bin files...")
+    t0 = time.time()
+    n_train, n_val = tokenize_split_to_bin(parquet_path, tokenizer, train_bin, val_bin, train_fraction=0.85)
+    print(f"Tokenizer: train={n_train:,} tokens, val={n_val:,} tokens (in {time.time() - t0:.1f}s)")
+
+    from ohlcv.data import make_token_bytes
+    token_bytes = make_token_bytes(device="cpu")
+    torch.save(token_bytes, token_bytes_path)
+    print(f"Tokenizer: saved token_bytes to {token_bytes_path}")
+    print(f"Tokenizer: vocab_size={tokenizer.get_vocab_size()}")
+
+
+# ---------------------------------------------------------------------------
 # Runtime utilities (imported by train.py)
 # ---------------------------------------------------------------------------
 
@@ -364,6 +427,11 @@ class Tokenizer:
     def from_directory(cls, tokenizer_dir=None, dataset=None):
         dataset_name = _resolve_dataset_name(dataset)
         resolved_dir = tokenizer_dir if tokenizer_dir is not None else _tokenizer_dir(dataset_name)
+        if dataset_name in OHLCV_DATASETS:
+            from ohlcv.tokenizer import OHLCVTokenizer
+            tok = OHLCVTokenizer.from_directory(resolved_dir, dataset=dataset_name)
+            tok.dataset = dataset_name
+            return tok
         with open(os.path.join(resolved_dir, "tokenizer.pkl"), "rb") as f:
             enc = pickle.load(f)
         return cls(enc, dataset=dataset_name)
@@ -419,6 +487,16 @@ def _document_batches(split, dataset=None, tokenizer_batch_size=128):
 
 
 def make_dataloader(tokenizer, B, T, split, device="cuda", dataset=None, buffer_size=1000):
+    dataset_name = _resolve_dataset_name(dataset or getattr(tokenizer, "dataset", None))
+    if dataset_name in OHLCV_DATASETS:
+        from ohlcv.data import make_dataloader_ohlcv
+        return make_dataloader_ohlcv(
+            tokenizer, B, T, split, device=device, dataset_dir=_dataset_root(dataset_name)
+        )
+    return _make_text_dataloader(tokenizer, B, T, split, device=device, dataset=dataset_name, buffer_size=buffer_size)
+
+
+def _make_text_dataloader(tokenizer, B, T, split, device="cuda", dataset=None, buffer_size=1000):
     """
     BOS-aligned dataloader with best-fit packing.
     Every row starts with BOS. Documents packed using best-fit to minimize cropping.
@@ -505,6 +583,13 @@ def evaluate_bpb(model, tokenizer, batch_size, device="cuda", dataset=None, eval
     are excluded from both sums.
     """
     dataset_name = _resolve_dataset_name(dataset or getattr(tokenizer, "dataset", None))
+    if dataset_name in OHLCV_DATASETS:
+        from ohlcv.data import evaluate_bpb_ohlcv
+        return evaluate_bpb_ohlcv(
+            model, tokenizer, batch_size, device=device,
+            dataset_dir=_dataset_root(dataset_name),
+            max_seq_len=MAX_SEQ_LEN, eval_tokens=eval_tokens,
+        )
     token_bytes = get_token_bytes(device=device, dataset=dataset_name)
     val_loader = make_dataloader(
         tokenizer,

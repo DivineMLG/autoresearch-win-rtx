@@ -18,3 +18,8 @@ AGENTS.md
 
 # Experimental code/artifacts
 dev/
+
+# Training artifacts
+*.pt
+run.log
+results.tsv

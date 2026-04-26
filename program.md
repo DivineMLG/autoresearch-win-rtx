@@ -2,6 +2,18 @@
 
 This is an experiment to have the LLM do its own research.
 
+## Domain context
+
+The dataset for this run is **`spy_1m`** — SPY 1-minute OHLCV price bars from Alpaca's IEX feed (2020-07 to present). It is *not* natural-language text. Read [ohlcv/tokenizer.py](ohlcv/tokenizer.py) and [ohlcv/data.py](ohlcv/data.py) for the data layer.
+
+Key properties to keep in mind when designing experiments:
+
+- **Vocab is tiny: 1282 tokens.** Layout: `0..255` open-return bins, `256..511` high-return, `512..767` low-return, `768..1023` close-return, `1024..1279` log-volume, `1280` BOS, `1281` GAP (inserted at session boundaries). Embedding/lm_head layers are therefore much smaller than in a text run — most of your params are in the transformer body.
+- **Strong periodic structure: 5 tokens per bar** in fixed `[O, H, L, C, V]` order. GAP tokens break the periodicity at overnight/weekend boundaries. Architectural ideas that exploit this (period-aware positional embeddings, channel-conditioned heads, etc.) are fair game.
+- **Small corpus: ~2.4M train tokens, ~426K val tokens.** With the default 5-min budget the model sees ~15 epochs per run. **Overfitting is the dominant risk** — regularization (dropout, weight decay, label smoothing), data efficiency (smaller models, better optimizers), and careful capacity sizing matter more here than they would on a 30M-token text corpus.
+- **Metric reminder.** `val_bpb` here is *bits per token* (we set `token_bytes = 1` uniformly because the OHLCV stream has no meaningful byte length). Random baseline ≈ log2(1282) ≈ 10.32. The current baseline is **~6.36**. Lower is still better and the metric is still vocab-independent across architecture changes.
+- **Do not modify `prepare.py` or anything under `ohlcv/`.** They define the fixed data layer and metric. Iterate on `train.py` only.
+
 ## Setup
 
 To set up a new experiment, work with the user to:
@@ -26,7 +38,7 @@ Each experiment runs on a single GPU. The training script runs for a **fixed tim
 - Modify `train.py` — this is the only file you edit. Everything is fair game: model architecture, optimizer, hyperparameters, training loop, batch size, model size, etc.
 
 **What you CANNOT do:**
-- Modify `prepare.py`. It is read-only. It contains the fixed evaluation, data loading, tokenizer, and training constants (time budget, sequence length, etc).
+- Modify `prepare.py` or any file under `ohlcv/`. They are read-only. They contain the fixed evaluation, data loading, tokenizer, and training constants (time budget, sequence length, etc).
 - Install new packages or add dependencies. You can only use what's already in `pyproject.toml`.
 - Modify the evaluation harness. The `evaluate_bpb` function in `prepare.py` is the ground truth metric.
 
